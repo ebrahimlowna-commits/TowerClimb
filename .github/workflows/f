@@ -1,0 +1,1098 @@
+package com.example.towerclimb
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AppOpsManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Process
+import android.provider.Settings
+import android.util.Size
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FitnessCenter
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.android.billingclient.api.*
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.pose.Pose
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseLandmark
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.time.LocalDate
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.min
+
+data class LandmarkTower(
+    val name: String,
+    val heightMeters: Int,
+    val badge: String,
+    val isProOnly: Boolean
+)
+
+enum class InflationMode(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+    val isProOnly: Boolean
+) {
+    NONE("NONE", "1x Steady", "Same reps every open", false),
+    ADD_5("ADD_5", "+5 Per Open", "10 -> 15 -> 20 -> 25", false),
+    ADD_10("ADD_10", "+10 Per Open", "10 -> 20 -> 30 -> 40", true),
+    DOUBLE("DOUBLE", "2x Brutal Double", "10 -> 20 -> 40 -> 80", true)
+}
+
+fun calculateRequiredReps(baseReps: Int, unlocksToday: Int, mode: InflationMode): Int {
+    return when (mode) {
+        InflationMode.NONE -> baseReps
+        InflationMode.ADD_5 -> baseReps + (unlocksToday * 5)
+        InflationMode.ADD_10 -> baseReps + (unlocksToday * 10)
+        InflationMode.DOUBLE -> baseReps * (1 shl min(unlocksToday, 6))
+    }
+}
+
+fun getWorldTowers(): List<LandmarkTower> = listOf(
+    LandmarkTower("Leaning Tower of Pisa", 57, "Bronze Climber", isProOnly = false),
+    LandmarkTower("Statue of Liberty", 93, "Torch Bearer", isProOnly = false),
+    LandmarkTower("Great Pyramid of Giza", 139, "Desert Explorer", isProOnly = true),
+    LandmarkTower("Eiffel Tower", 330, "Paris Legend", isProOnly = true),
+    LandmarkTower("Empire State Building", 443, "Skyline Master", isProOnly = true),
+    LandmarkTower("Burj Khalifa", 828, "Cloud Conqueror", isProOnly = true),
+    LandmarkTower("Mount Everest", 8849, "World Champion", isProOnly = true)
+)
+
+fun hasUsageStatsPermission(context: Context): Boolean {
+    val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+    val mode = appOps.unsafeCheckOpNoThrow(
+        AppOpsManager.OPSTR_GET_USAGE_STATS,
+        Process.myUid(),
+        context.packageName
+    )
+    return mode == AppOpsManager.MODE_ALLOWED
+}
+
+class AppBlockerService : Service() {
+    private val handler = Handler(Looper.getMainLooper())
+    private var secondsInSession = 0
+
+    private val monitorRunnable = object : Runnable {
+        override fun run() {
+            val prefs = getSharedPreferences("tower_climb_prefs", Context.MODE_PRIVATE)
+            val blockedPackages = prefs.getStringSet("blocked_apps", emptySet()) ?: emptySet()
+            var sessionActive = prefs.getBoolean("session_unlocked", false)
+            val currentForegroundApp = getForegroundPackageName()
+
+            if (currentForegroundApp != null) {
+                if (currentForegroundApp in blockedPackages) {
+                    if (sessionActive) {
+                        secondsInSession++
+                        if (secondsInSession >= 600) {
+                            sessionActive = false
+                            secondsInSession = 0
+                            prefs.edit().putBoolean("session_unlocked", false).apply()
+                        }
+                    }
+
+                    if (!sessionActive) {
+                        val lockIntent = Intent(this@AppBlockerService, MainActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                            putExtra("FORCE_LOCK_SCREEN", true)
+                        }
+                        startActivity(lockIntent)
+                    }
+                } else if (currentForegroundApp != packageName) {
+                    if (sessionActive) {
+                        secondsInSession = 0
+                        prefs.edit().putBoolean("session_unlocked", false).apply()
+                    }
+                }
+            }
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        startForegroundNotification()
+        handler.post(monitorRunnable)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    private fun getForegroundPackageName(): String? {
+        val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val now = System.currentTimeMillis()
+        val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, now - 10_000, now)
+        return stats?.maxByOrNull { it.lastTimeUsed }?.packageName
+    }
+
+    private fun startForegroundNotification() {
+        val channelId = "towerclimb_guard"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "App Lock Guard",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+        val notification: Notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("TowerClimb Lock Active")
+            .setContentText("Every app open increases your push-up price.")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .build()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(101, notification)
+        }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(monitorRunnable)
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+}
+
+class BillingManager(context: Context) : PurchasesUpdatedListener {
+    private val prefs = context.getSharedPreferences("tower_climb_prefs", Context.MODE_PRIVATE)
+
+    private val _isPro = MutableStateFlow(prefs.getBoolean("is_pro_user", false))
+    val isPro = _isPro.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage = _statusMessage.asStateFlow()
+
+    private var productDetailsMap = mutableMapOf<String, ProductDetails>()
+
+    private val billingClient = BillingClient.newBuilder(context)
+        .setListener(this)
+        .enablePendingPurchases(
+            PendingPurchasesParams.newBuilder().enableOneTimeProducts().build()
+        )
+        .build()
+
+    init {
+        startConnection()
+    }
+
+    private fun startConnection() {
+        billingClient.startConnection(object : BillingClientStateListener {
+            override fun onBillingSetupFinished(result: BillingResult) {
+                if (result.responseCode == BillingClient.BillingResponseCode.OK) {
+                    queryProducts()
+                    restorePurchases()
+                }
+            }
+            override fun onBillingServiceDisconnected() {}
+        })
+    }
+private fun queryProducts() {
+val productList = listOf(
+QueryProductDetailsParams.Product.newBuilder()
+.setProductId("pro_monthly")
+.setProductType(BillingClient.ProductType.SUBS)
+.build(),
+QueryProductDetailsParams.Product.newBuilder()
+.setProductId("pro_yearly")
+.setProductType(BillingClient.ProductType.SUBS)
+.build()
+)
+val params = QueryProductDetailsParams.newBuilder().setProductList(productList).build()
+billingClient.queryProductDetailsAsync(params) { _, detailsList ->
+detailsList.forEach { productDetailsMap[it.productId] = it }
+}
+}
+fun launchSubscription(activity: Activity, productId: String) {
+val details = productDetailsMap[productId]
+if (details == null) {
+_statusMessage.value = "Store loading. Ensure '$productId' is active in Google Play Console."
+return
+}
+val offerToken = details.subscriptionOfferDetails?.firstOrNull()?.offerToken ?: return
+val productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
+.setProductDetails(details)
+.setOfferToken(offerToken)
+.build()
+val flowParams = BillingFlowParams.newBuilder()
+.setProductDetailsParamsList(listOf(productParams))
+.build()
+billingClient.launchBillingFlow(activity, flowParams)
+}
+fun restorePurchases() {
+val params = QueryPurchasesParams.newBuilder()
+.setProductType(BillingClient.ProductType.SUBS)
+.build()
+billingClient.queryPurchasesAsync(params) { _, purchases ->
+val hasActiveSub = purchases.any { it.purchaseState == Purchase.PurchaseState.PURCHASED }
+setProStatus(hasActiveSub)
+if (hasActiveSub) _statusMessage.value = "Pro subscription restored!"
+}
+}
+override fun onPurchasesUpdated(result: BillingResult, purchases: List?) {
+if (result.responseCode == BillingClient.BillingResponseCode.OK && purchases != null) {
+for (purchase in purchases) {
+if (purchase.purchaseState == Purchase.PurchaseState.PURCHASED) {
+if (!purchase.isAcknowledged) {
+val ackParams = AcknowledgePurchaseParams.newBuilder()
+.setPurchaseToken(purchase.purchaseToken)
+.build()
+billingClient.acknowledgePurchase(ackParams) { setProStatus(true) }
+} else {
+setProStatus(true)
+}
+}
+}
+}
+}
+private fun setProStatus(active: Boolean) {
+_isPro.value = active
+prefs.edit().putBoolean("is_pro_user", active).apply()
+}
+}
+@Composable
+fun PushUpCameraView(
+modifier: Modifier = Modifier,
+onRepCompleted: () -> Unit,
+onFormFeedback: (String) -> Unit
+) {
+val lifecycleOwner = LocalLifecycleOwner.current
+val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
+var landmarks by remember { mutableStateOf<List<Pair<Float, Float>>>(emptyList()) }
+var imageSize by remember { mutableStateOf(Size(480, 640)) }
+var isDownPosition by remember { mutableStateOf(false) }
+val poseDetector = remember {
+val options = PoseDetectorOptions.Builder()
+.setDetectorMode(PoseDetectorOptions.STREAM_MODE)
+.build()
+PoseDetection.getClient(options)
+}
+DisposableEffect(Unit) {
+onDispose {
+cameraExecutor.shutdown()
+poseDetector.close()
+}
+}
+Box(modifier = modifier) {
+AndroidView(
+modifier = Modifier.fillMaxSize(),
+factory = { ctx ->
+val previewView = PreviewView(ctx)
+val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+cameraProviderFuture.addListener({
+val cameraProvider = cameraProviderFuture.get()
+val preview = Preview.Builder().build().also {
+it.setSurfaceProvider(previewView.surfaceProvider)
+}
+val imageAnalyzer = ImageAnalysis.Builder()
+.setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+.build()
+.also { analysis ->
+analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+processImageProxy(
+poseDetector = poseDetector,
+imageProxy = imageProxy,
+onPoseDetected = { pose, width, height ->
+imageSize = Size(width, height)
+val trackedPoints = listOfNotNull(
+pose.getPoseLandmark(PoseLandmark.LEFT_SHOULDER),
+pose.getPoseLandmark(PoseLandmark.RIGHT_SHOULDER),
+pose.getPoseLandmark(PoseLandmark.LEFT_ELBOW),
+pose.getPoseLandmark(PoseLandmark.RIGHT_ELBOW),
+pose.getPoseLandmark(PoseLandmark.LEFT_WRIST),
+pose.getPoseLandmark(PoseLandmark.RIGHT_WRIST)
+).filter { it.inFrameLikelihood > 0.65f }
+landmarks = trackedPoints.map { Pair(it.position.x, it.position.y) }
+val angle = getBestArmAngle(pose)
+if (angle == null) {
+onFormFeedback("Prop phone on floor so arms & shoulders are visible")
+} else {
+when {
+angle < 95.0 -> {
+isDownPosition = true
+onFormFeedback("Good depth! Now push all the way up!")
+}
+isDownPosition && angle > 155.0 -> {
+isDownPosition = false
+onFormFeedback("Rep counted! Keep going!")
+onRepCompleted()
+}
+!isDownPosition -> {
+onFormFeedback("Lower chest until elbows bend past 90 degrees")
+}
+}
+}
+}
+)
+}
+}
+cameraProvider.unbindAll()
+cameraProvider.bindToLifecycle(
+lifecycleOwner,
+CameraSelector.DEFAULT_FRONT_CAMERA,
+preview,
+imageAnalyzer
+)
+}, ContextCompat.getMainExecutor(ctx))
+previewView
+}
+)
+Canvas(modifier = Modifier.fillMaxSize()) {
+val scaleX = size.width / imageSize.width.toFloat()
+val scaleY = size.height / imageSize.height.toFloat()
+landmarks.forEach { (x, y) ->
+val mirroredX = size.width - (x * scaleX)
+val mappedY = y * scaleY
+drawCircle(
+color = Color(0xFFD4AF37),
+radius = 14f,
+center = Offset(mirroredX, mappedY)
+)
+}
+}
+}
+}
+@SuppressLint("UnsafeOptInUsageError")
+private fun processImageProxy(
+poseDetector: com.google.mlkit.vision.pose.PoseDetector,
+imageProxy: ImageProxy,
+onPoseDetected: (Pose, Int, Int) -> Unit
+) {
+val mediaImage = imageProxy.image
+if (mediaImage != null) {
+val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+poseDetector.process(image)
+.addOnSuccessListener { pose -> onPoseDetected(pose, image.width, image.height) }
+.addOnCompleteListener { imageProxy.close() }
+} else {
+imageProxy.close()
+}
+}
+private fun getBestArmAngle(pose: Pose): Double? {
+val lShoulder = pose.getPoseLandmark(PoseLandmark.LEFT_SHOULDER)
+val lElbow = pose.getPoseLandmark(PoseLandmark.LEFT_ELBOW)
+val lWrist = pose.getPoseLandmark(PoseLandmark.LEFT_WRIST)
+if (lShoulder != null && lElbow != null && lWrist != null &&
+lShoulder.inFrameLikelihood > 0.65f && lElbow.inFrameLikelihood > 0.65f && lWrist.inFrameLikelihood > 0.65f
+) {
+return calculateJointAngle(lShoulder, lElbow, lWrist)
+}
+val rShoulder = pose.getPoseLandmark(PoseLandmark.RIGHT_SHOULDER)
+val rElbow = pose.getPoseLandmark(PoseLandmark.RIGHT_ELBOW)
+val rWrist = pose.getPoseLandmark(PoseLandmark.RIGHT_WRIST)
+if (rShoulder != null && rElbow != null && rWrist != null &&
+rShoulder.inFrameLikelihood > 0.65f && rElbow.inFrameLikelihood > 0.65f && rWrist.inFrameLikelihood > 0.65f
+) {
+return calculateJointAngle(rShoulder, rElbow, rWrist)
+}
+return null
+}
+private fun calculateJointAngle(first: PoseLandmark, mid: PoseLandmark, last: PoseLandmark): Double {
+var result = Math.toDegrees(
+atan2((last.position.y - mid.position.y).toDouble(), (last.position.x - mid.position.x).toDouble()) -
+atan2((first.position.y - mid.position.y).toDouble(), (first.position.x - mid.position.x).toDouble())
+)
+result = abs(result)
+if (result > 180.0) result = 360.0 - result
+return result
+}
+class MainActivity : ComponentActivity() {
+override fun onCreate(savedInstanceState: Bundle?) {
+super.onCreate(savedInstanceState)
+val billingManager = BillingManager(applicationContext)
+setContent {
+MaterialTheme(colorScheme = darkColorScheme()) {
+TowerClimbApp(billingManager)
+}
+}
+}
+}
+@Composable
+fun TowerClimbApp(billingManager: BillingManager) {
+val context = LocalContext.current
+val lifecycleOwner = LocalLifecycleOwner.current
+val prefs = remember { context.getSharedPreferences("tower_climb_prefs", Context.MODE_PRIVATE) }
+val isPro by billingManager.isPro.collectAsState()
+var showPaywall by remember { mutableStateOf(false) }
+val todayStr = LocalDate.now().toString()
+if (prefs.getString("last_active_date", "") != todayStr) {
+prefs.edit()
+.putString("last_active_date", todayStr)
+.putInt("unlocks_today", 0)
+.putBoolean("session_unlocked", false)
+.apply()
+}
+var selectedTab by remember { mutableIntStateOf(0) }
+var lifetimePushUps by remember { mutableIntStateOf(prefs.getInt("lifetime_reps", 0)) }
+var unlocksToday by remember { mutableIntStateOf(prefs.getInt("unlocks_today", 0)) }
+var sessionUnlocked by remember { mutableStateOf(prefs.getBoolean("session_unlocked", false)) }
+var blockedApps by remember { mutableStateOf<Set>(prefs.getStringSet("blocked_apps", emptySet()) ?: emptySet()) }
+var baseReps by remember { mutableIntStateOf(prefs.getInt("base_reps", 10)) }
+var inflationMode by remember {
+val savedMode = prefs.getString("inflation_mode", InflationMode.ADD_5.id)
+mutableStateOf(InflationMode.entries.find { it.id == savedMode } ?: InflationMode.ADD_5)
+}
+var hasCameraPerm by remember {
+mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+}
+var hasUsagePerm by remember { mutableStateOf(hasUsageStatsPermission(context)) }
+var hasOverlayPerm by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+hasCameraPerm = it
+}
+DisposableEffect(lifecycleOwner) {
+val observer = LifecycleEventObserver { _, event ->
+if (event == Lifecycle.Event.ON_RESUME) {
+hasUsagePerm = hasUsageStatsPermission(context)
+hasOverlayPerm = Settings.canDrawOverlays(context)
+sessionUnlocked = prefs.getBoolean("session_unlocked", false)
+}
+}
+lifecycleOwner.lifecycle.addObserver(observer)
+onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+}
+LaunchedEffect(blockedApps, hasUsagePerm, hasOverlayPerm) {
+if (blockedApps.isNotEmpty() && hasUsagePerm && hasOverlayPerm) {
+ContextCompat.startForegroundService(context, Intent(context, AppBlockerService::class.java))
+}
+}
+if (showPaywall) {
+ProPaywallSheet(billingManager = billingManager, onDismiss = { showPaywall = false })
+return
+}
+Scaffold(
+containerColor = Color(0xFF09090B),
+bottomBar = {
+NavigationBar(containerColor = Color(0xFF121216)) {
+NavigationBarItem(
+selected = selectedTab == 0,
+onClick = { selectedTab = 0 },
+icon = { Icon(Icons.Default.FitnessCenter, contentDescription = "Workout") },
+label = { Text("Push-Ups") }
+)
+NavigationBarItem(
+selected = selectedTab == 1,
+onClick = { selectedTab = 1 },
+icon = { Icon(Icons.Default.Public, contentDescription = "Towers") },
+label = { Text("Towers") }
+)
+NavigationBarItem(
+selected = selectedTab == 2,
+onClick = { selectedTab = 2 },
+icon = { Icon(Icons.Default.Lock, contentDescription = "Locks") },
+label = { Text("Rules & Locks") }
+)
+}
+}
+) { padding ->
+Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+when (selectedTab) {
+0 -> WorkoutUnlockTab(
+lifetimePushUps = lifetimePushUps,
+unlocksToday = unlocksToday,
+sessionUnlocked = sessionUnlocked,
+baseReps = baseReps,
+inflationMode = inflationMode,
+isPro = isPro,
+hasCameraPerm = hasCameraPerm,
+onOpenPaywall = { showPaywall = true },
+onRequestCamera = { cameraLauncher.launch(Manifest.permission.CAMERA) },
+onClaimUnlock = { repsDone ->
+if (!isPro && unlocksToday >= 2) {
+showPaywall = true
+} else {
+lifetimePushUps += repsDone
+unlocksToday += 1
+sessionUnlocked = true
+prefs.edit()
+.putInt("lifetime_reps", lifetimePushUps)
+.putInt("unlocks_today", unlocksToday)
+.putBoolean("session_unlocked", true)
+.apply()
+}
+}
+)
+1 -> TowersLeaderboardTab(
+lifetimePushUps = lifetimePushUps,
+isPro = isPro,
+onOpenPaywall = { showPaywall = true }
+)
+2 -> AppLocksSetupTab(
+blockedApps = blockedApps,
+baseReps = baseReps,
+inflationMode = inflationMode,
+isPro = isPro,
+hasUsagePerm = hasUsagePerm,
+hasOverlayPerm = hasOverlayPerm,
+onOpenPaywall = { showPaywall = true },
+onUpdateBaseReps = { newBase ->
+baseReps = newBase
+prefs.edit().putInt("base_reps", newBase).apply()
+},
+onUpdateInflationMode = { newMode ->
+if (newMode.isProOnly && !isPro) {
+showPaywall = true
+} else {
+inflationMode = newMode
+prefs.edit().putString("inflation_mode", newMode.id).apply()
+}
+},
+onToggleApp = { pkg ->
+val updated = blockedApps.toMutableSet().apply {
+if (contains(pkg)) remove(pkg) else add(pkg)
+}
+blockedApps = updated
+prefs.edit().putStringSet("blocked_apps", updated).apply()
+},
+onResetProgress = {
+lifetimePushUps = 0
+unlocksToday = 0
+sessionUnlocked = false
+prefs.edit()
+.putInt("lifetime_reps", 0)
+.putInt("unlocks_today", 0)
+.putBoolean("session_unlocked", false)
+.apply()
+}
+)
+}
+}
+}
+}
+@Composable
+fun WorkoutUnlockTab(
+lifetimePushUps: Int,
+unlocksToday: Int,
+sessionUnlocked: Boolean,
+baseReps: Int,
+inflationMode: InflationMode,
+isPro: Boolean,
+hasCameraPerm: Boolean,
+onOpenPaywall: () -> Unit,
+onRequestCamera: () -> Unit,
+onClaimUnlock: (Int) -> Unit
+) {
+var currentSetReps by remember { mutableIntStateOf(0) }
+var formHint by remember { mutableStateOf("Prop phone on floor facing you") }
+var cameraActive by remember { mutableStateOf(false) }
+val requiredReps = calculateRequiredReps(baseReps, unlocksToday, inflationMode)
+val nextOpenReps = calculateRequiredReps(baseReps, unlocksToday + 1, inflationMode)
+val freeLimitReached = !isPro && unlocksToday >= 2
+val towers = getWorldTowers()
+val nextTower = towers.firstOrNull { (lifetimePushUps + currentSetReps) < it.heightMeters } ?: towers.last()
+val pushUpsRemaining = (nextTower.heightMeters - (lifetimePushUps + currentSetReps)).coerceAtLeast(0)
+Column(
+modifier = Modifier.fillMaxSize().padding(16.dp),
+verticalArrangement = Arrangement.SpaceBetween
+) {
+Card(
+colors = CardDefaults.cardColors(containerColor = Color(0xFF18181B)),
+shape = RoundedCornerShape(16.dp),
+modifier = Modifier.fillMaxWidth()
+) {
+Column(modifier = Modifier.padding(16.dp)) {
+Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+Text("CLIMBING: ${nextTower.name.uppercase()}", color = Color(0xFFD4AF37), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+Text(
+text = if (isPro) "PRO UNLIMITED" else "FREE (${2 - unlocksToday.coerceAtMost(2)}/2 LEFT)",
+color = if (isPro) Color(0xFF10B981) else Color(0xFFD4AF37),
+fontWeight = FontWeight.Bold,
+fontSize = 11.sp,
+modifier = Modifier.clickable { if (!isPro) onOpenPaywall() }
+)
+}
+Spacer(modifier = Modifier.height(6.dp))
+Text(
+text = "$pushUpsRemaining more push-ups to reach the top!",
+color = Color.White,
+fontSize = 18.sp,
+fontWeight = FontWeight.Bold
+)
+Spacer(modifier = Modifier.height(10.dp))
+LinearProgressIndicator(
+progress = { ((lifetimePushUps + currentSetReps).toFloat() / nextTower.heightMeters).coerceIn(0f, 1f) },
+modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+color = Color(0xFFD4AF37),
+trackColor = Color(0xFF27272A)
+)
+}
+}
+Box(
+modifier = Modifier
+.fillMaxWidth()
+.weight(1f)
+.padding(vertical = 12.dp)
+.clip(RoundedCornerShape(20.dp))
+.background(Color(0xFF121216)),
+contentAlignment = Alignment.Center
+) {
+if (cameraActive && hasCameraPerm && !freeLimitReached) {
+PushUpCameraView(
+modifier = Modifier.fillMaxSize(),
+onRepCompleted = { currentSetReps += 1 },
+onFormFeedback = { formHint = it }
+)
+Column(
+modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+horizontalAlignment = Alignment.CenterHorizontally
+) {
+Text("$currentSetReps / $requiredReps", color = Color.White, fontSize = 54.sp, fontWeight = FontWeight.ExtraBold)
+Text(formHint, color = Color(0xFFD4AF37), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+}
+} else {
+Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+Text(
+text = when {
+freeLimitReached -> "DAILY FREE LIMIT REACHED"
+sessionUnlocked -> "1 APP OPEN UNLOCKED - READY"
+else -> "App Open #${unlocksToday + 1} Today - ${inflationMode.label}"
+},
+color = if (sessionUnlocked && !freeLimitReached) Color(0xFF10B981) else Color(0xFFEF4444),
+fontWeight = FontWeight.Bold,
+fontSize = 13.sp
+)
+Spacer(modifier = Modifier.height(8.dp))
+Text(
+text = if (freeLimitReached) "Upgrade to Pro" else "$requiredReps Push-Ups",
+color = Color.White,
+fontSize = 30.sp,
+fontWeight = FontWeight.ExtraBold
+)
+Text(
+text = if (freeLimitReached) "Free users get 2 unlocks/day. Go Pro for unlimited." else "Next app open after this will cost $nextOpenReps push-ups",
+color = Color.Gray,
+fontSize = 13.sp
+)
+Spacer(modifier = Modifier.height(20.dp))
+Button(
+onClick = {
+if (freeLimitReached) {
+onOpenPaywall()
+} else {
+if (!hasCameraPerm) onRequestCamera()
+cameraActive = true
+}
+},
+colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD4AF37))
+) {
+Text(
+text = if (freeLimitReached) "Unlock Unlimited Unlocks" else "Start AI Camera Counter",
+color = Color.Black,
+fontWeight = FontWeight.Bold
+)
+}
+}
+}
+}
+Button(
+onClick = {
+onClaimUnlock(currentSetReps)
+currentSetReps = 0
+cameraActive = false
+},
+enabled = currentSetReps >= requiredReps,
+colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981), disabledContainerColor = Color(0xFF27272A)),
+modifier = Modifier.fillMaxWidth().height(56.dp),
+shape = RoundedCornerShape(14.dp)
+) {
+Text(
+text = if (currentSetReps >= requiredReps) "Unlock 1 App Open Now" else "Complete ${requiredReps - currentSetReps} More Push-Ups",
+color = if (currentSetReps >= requiredReps) Color.Black else Color.Gray,
+fontWeight = FontWeight.Bold,
+fontSize = 16.sp
+)
+}
+}
+}
+@Composable
+fun TowersLeaderboardTab(lifetimePushUps: Int, isPro: Boolean, onOpenPaywall: () -> Unit) {
+val towers = getWorldTowers()
+Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+Text("World Landmark Climb", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+Text("Lifetime Push-Ups: $lifetimePushUps m", color = Color(0xFFD4AF37), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+Spacer(modifier = Modifier.height(16.dp))
+LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+items(towers) { tower ->
+val lockedByPaywall = tower.isProOnly && !isPro
+val conquered = lifetimePushUps >= tower.heightMeters && !lockedByPaywall
+val remaining = (tower.heightMeters - lifetimePushUps).coerceAtLeast(0)
+Card(
+colors = CardDefaults.cardColors(containerColor = if (conquered) Color(0xFF064E3B) else Color(0xFF18181B)),
+modifier = Modifier.fillMaxWidth().clickable { if (lockedByPaywall) onOpenPaywall() }
+) {
+Row(
+modifier = Modifier.padding(16.dp).fillMaxWidth(),
+horizontalArrangement = Arrangement.SpaceBetween,
+verticalAlignment = Alignment.CenterVertically
+) {
+Column {
+Row(verticalAlignment = Alignment.CenterVertically) {
+Text(tower.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+if (lockedByPaywall) {
+Spacer(modifier = Modifier.width(6.dp))
+Text("PRO", color = Color(0xFFD4AF37), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+}
+}
+Text(
+text = when {
+lockedByPaywall -> "Tap to unlock with TowerClimb Pro"
+conquered -> "CONQUERED - ${tower.badge}"
+else -> "$remaining push-ups left to summit"
+},
+color = if (conquered) Color(0xFF6EE7B7) else Color.Gray,
+fontSize = 13.sp
+)
+}
+Text("${tower.heightMeters}m", color = Color(0xFFD4AF37), fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+}
+}
+}
+}
+}
+}
+@Composable
+fun AppLocksSetupTab(
+blockedApps: Set,
+baseReps: Int,
+inflationMode: InflationMode,
+isPro: Boolean,
+hasUsagePerm: Boolean,
+hasOverlayPerm: Boolean,
+onOpenPaywall: () -> Unit,
+onUpdateBaseReps: (Int) -> Unit,
+onUpdateInflationMode: (InflationMode) -> Unit,
+onToggleApp: (String) -> Unit,
+onResetProgress: () -> Unit
+) {
+val context = LocalContext.current
+var showLegalDialog by remember { mutableStateOf(false) }
+val popularApps = listOf(
+Pair("TikTok", "com.zhiliaoapp.musically"),
+Pair("Instagram", "com.instagram.android"),
+Pair("YouTube", "com.google.android.youtube"),
+Pair("Snapchat", "com.snapchat.android"),
+Pair("X (Twitter)", "com.twitter.android")
+)
+LazyColumn(
+modifier = Modifier.fillMaxSize().padding(16.dp),
+verticalArrangement = Arrangement.spacedBy(12.dp)
+) {
+item {
+Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+Text("Rules & App Locks", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+if (!isPro) {
+Button(onClick = onOpenPaywall, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD4AF37))) {
+Icon(Icons.Default.Star, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+Spacer(modifier = Modifier.width(4.dp))
+Text("Go Pro", color = Color.Black, fontWeight = FontWeight.Bold)
+}
+}
+}
+}
+if (!hasUsagePerm || !hasOverlayPerm) {
+item {
+Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)), modifier = Modifier.fillMaxWidth()) {
+Column(modifier = Modifier.padding(16.dp)) {
+Text("Required Android Permissions", color = Color.White, fontWeight = FontWeight.Bold)
+Spacer(modifier = Modifier.height(8.dp))
+if (!hasUsagePerm) {
+Button(onClick = { context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }) {
+Text("1. Enable Usage Access")
+}
+}
+if (!hasOverlayPerm) {
+Button(onClick = {
+context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
+}) {
+Text("2. Enable Display Over Other Apps")
+}
+}
+}
+}
+}
+}
+item {
+Text("Starting Price (1st App Open):", color = Color.Gray, fontSize = 14.sp)
+Spacer(modifier = Modifier.height(6.dp))
+Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+listOf(5, 10, 15, 20).forEach { reps ->
+FilterChip(
+selected = baseReps == reps,
+onClick = { onUpdateBaseReps(reps) },
+label = { Text("$reps Reps") }
+)
+}
+}
+}
+item {
+Text("Rep Inflation Per App Open:", color = Color.Gray, fontSize = 14.sp)
+Spacer(modifier = Modifier.height(6.dp))
+Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+InflationMode.entries.forEach { mode ->
+val isSelected = inflationMode == mode
+Card(
+colors = CardDefaults.cardColors(containerColor = if (isSelected) Color(0xFF27272A) else Color(0xFF18181B)),
+modifier = Modifier.fillMaxWidth().clickable { onUpdateInflationMode(mode) }
+) {
+Row(
+modifier = Modifier.padding(14.dp).fillMaxWidth(),
+horizontalArrangement = Arrangement.SpaceBetween,
+verticalAlignment = Alignment.CenterVertically
+) {
+Column {
+Row(verticalAlignment = Alignment.CenterVertically) {
+Text(mode.label, color = if (isSelected) Color(0xFFD4AF37) else Color.White, fontWeight = FontWeight.Bold)
+if (mode.isProOnly && !isPro) {
+Spacer(modifier = Modifier.width(6.dp))
+Text("PRO", color = Color(0xFFD4AF37), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+}
+}
+Text(mode.subtitle, color = Color.Gray, fontSize = 12.sp)
+}
+RadioButton(selected = isSelected, onClick = { onUpdateInflationMode(mode) })
+}
+}
+}
+}
+}
+item {
+Text("Select Apps to Lock:", color = Color.Gray, fontSize = 14.sp)
+}
+items(popularApps) { (appName, pkgName) ->
+val isLocked = pkgName in blockedApps
+Card(
+colors = CardDefaults.cardColors(containerColor = Color(0xFF18181B)),
+modifier = Modifier.fillMaxWidth().clickable { onToggleApp(pkgName) }
+) {
+Row(
+modifier = Modifier.padding(16.dp).fillMaxWidth(),
+horizontalArrangement = Arrangement.SpaceBetween,
+verticalAlignment = Alignment.CenterVertically
+) {
+Text(appName, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+Switch(checked = isLocked, onCheckedChange = { onToggleApp(pkgName) })
+}
+}
+}
+item {
+Spacer(modifier = Modifier.height(12.dp))
+Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+Text(
+text = "Terms, Privacy & No-Refund Policy",
+color = Color.Gray,
+fontSize = 13.sp,
+modifier = Modifier.clickable { showLegalDialog = true }.padding(vertical = 8.dp)
+)
+Text(
+text = "Reset Stats to 0",
+color = Color(0xFFEF4444),
+fontSize = 13.sp,
+modifier = Modifier.clickable { onResetProgress() }.padding(vertical = 8.dp)
+)
+}
+}
+}
+if (showLegalDialog) {
+LegalPolicyDialog(onDismiss = { showLegalDialog = false })
+}
+}
+@Composable
+fun ProPaywallSheet(billingManager: BillingManager, onDismiss: () -> Unit) {
+val context = LocalContext.current
+val activity = context as? Activity
+var selectedPlan by remember { mutableStateOf("pro_yearly") }
+var showLegalDialog by remember { mutableStateOf(false) }
+val statusMsg by billingManager.statusMessage.collectAsState()
+Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF09090B)) {
+Column(
+modifier = Modifier.fillMaxSize().padding(20.dp).verticalScroll(rememberScrollState()),
+horizontalAlignment = Alignment.CenterHorizontally,
+verticalArrangement = Arrangement.SpaceBetween
+) {
+Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+IconButton(onClick = onDismiss) {
+Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.Gray)
+}
+}
+Column(horizontalAlignment = Alignment.CenterHorizontally) {
+Text("UNLOCK TOWERCLIMB PRO", color = Color(0xFFD4AF37), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+Spacer(modifier = Modifier.height(6.dp))
+Text(
+text = "Climb Every Monument.\nMaster Your Discipline.",
+color = Color.White,
+fontSize = 26.sp,
+fontWeight = FontWeight.ExtraBold,
+textAlign = TextAlign.Center
+)
+Spacer(modifier = Modifier.height(20.dp))
+val perks = listOf(
+"Unlimited Daily App Unlocks (Free = 2/day)",
+"Unlock 2x Brutal Double Rep Inflation Mode",
+"Climb Eiffel Tower, Burj Khalifa & Mount Everest",
+"Strict Anti-Cheat Camera Pose Tracking"
+)
+perks.forEach { perk ->
+Row(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF10B981), modifier = Modifier.size(20.dp))
+Spacer(modifier = Modifier.width(10.dp))
+Text(perk, color = Color.White, fontSize = 14.sp)
+}
+}
+Spacer(modifier = Modifier.height(24.dp))
+PlanOptionCard(
+title = "Yearly Access (Save 52%)",
+price = "$39.99 / year",
+subtitle = "Includes 3-Day Free Trial - Billed annually",
+selected = selectedPlan == "pro_yearly",
+onClick = { selectedPlan = "pro_yearly" }
+)
+Spacer(modifier = Modifier.height(12.dp))
+PlanOptionCard(
+title = "Monthly Access",
+price = "$6.99 / month",
+subtitle = "Billed monthly - Cancel anytime",
+selected = selectedPlan == "pro_monthly",
+onClick = { selectedPlan = "pro_monthly" }
+)
+if (statusMsg != null) {
+Spacer(modifier = Modifier.height(10.dp))
+Text(statusMsg!!, color = Color(0xFFD4AF37), fontSize = 12.sp, textAlign = TextAlign.Center)
+}
+}
+Column(horizontalAlignment = Alignment.CenterHorizontally) {
+Button(
+onClick = { activity?.let { billingManager.launchSubscription(it, selectedPlan) } },
+colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD4AF37)),
+modifier = Modifier.fillMaxWidth().height(56.dp),
+shape = RoundedCornerShape(14.dp)
+) {
+Text("Continue to Subscription", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+}
+Spacer(modifier = Modifier.height(12.dp))
+Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
+Text("Restore Purchases", color = Color.Gray, fontSize = 12.sp, modifier = Modifier.clickable { billingManager.restorePurchases() })
+Text("|", color = Color.DarkGray)
+Text("Terms, Privacy & Refund Policy", color = Color.Gray, fontSize = 12.sp, modifier = Modifier.clickable { showLegalDialog = true })
+}
+Spacer(modifier = Modifier.height(8.dp))
+Text(
+text = "Subscriptions auto-renew unless canceled at least 24 hours before the end of the current period in Google Play Settings. Digital subscriptions are non-refundable once the billing period begins, subject to applicable Google Play policies.",
+color = Color.DarkGray,
+fontSize = 10.sp,
+textAlign = TextAlign.Center,
+lineHeight = 13.sp
+)
+}
+}
+}
+if (showLegalDialog) {
+LegalPolicyDialog(onDismiss = { showLegalDialog = false })
+}
+}
+@Composable
+private fun PlanOptionCard(title: String, price: String, subtitle: String, selected: Boolean, onClick: () -> Unit) {
+val borderColor = if (selected) Color(0xFFD4AF37) else Color(0xFF27272A)
+Column(
+modifier = Modifier
+.fillMaxWidth()
+.border(2.dp, borderColor, RoundedCornerShape(14.dp))
+.background(Color(0xFF18181B), RoundedCornerShape(14.dp))
+.clickable { onClick() }
+.padding(16.dp)
+) {
+Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+Text(price, color = Color(0xFFD4AF37), fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
+}
+Spacer(modifier = Modifier.height(4.dp))
+Text(subtitle, color = Color.Gray, fontSize = 12.sp)
+}
+}
+@Composable
+fun LegalPolicyDialog(onDismiss: () -> Unit) {
+AlertDialog(
+onDismissRequest = onDismiss,
+containerColor = Color(0xFF18181B),
+title = { Text("Terms, Privacy & No-Refund Policy", color = Color.White, fontWeight = FontWeight.Bold) },
+text = {
+Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+Text(
+text = "1. No-Refund Policy: All TowerClimb Pro subscription payments are final and non-refundable once a billing cycle starts, except where required by mandatory local law or Google Play's standard refund window.\n\n" +
+"2. Auto-Renewal: You may cancel auto-renewal anytime via Google Play Store > Subscriptions.\n\n" +
+"3. Camera & Privacy: All push-up pose detection runs 100% locally on your device using Google ML Kit. Zero camera video or photos are ever recorded, stored, or uploaded to any server.\n\n" +
+"4. Health Disclaimer: Consult a physician before starting any physical exercise routine. Stop immediately if you feel pain or dizziness.",
+color = Color.LightGray,
+fontSize = 13.sp
+)
+}
+},
+confirmButton = {
+TextButton(onClick = onDismiss) {
+Text("I Agree", color = Color(0xFFD4AF37), fontWeight = FontWeight.Bold)
+}
+}
+)
+}
+
+
